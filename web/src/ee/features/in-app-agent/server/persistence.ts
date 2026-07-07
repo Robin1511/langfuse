@@ -1166,7 +1166,6 @@ function compactObject<T extends Record<string, unknown>>(value: T): T {
   ) as T;
 }
 
-export function getDefaultConversationTitle(date: Date) {
 function parseSandboxToolCallValue(value: string | undefined) {
   if (!value) {
     return null;
