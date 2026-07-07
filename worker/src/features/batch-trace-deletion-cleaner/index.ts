@@ -80,8 +80,10 @@ export class BatchTraceDeletionCleaner extends PeriodicExclusiveRunner {
             pendingCount: workload.pendingCount,
           });
 
-          await this.processProject(workload.projectId);
-          recordIncrement(`${METRIC_PREFIX}.projects_processed`, 1);
+          const processed = await this.processProject(workload.projectId);
+          if (processed) {
+            recordIncrement(`${METRIC_PREFIX}.projects_processed`, 1);
+          }
         } else {
           logger.info(`${this.name}: No pending trace deletions to process`);
         }
@@ -125,7 +127,7 @@ export class BatchTraceDeletionCleaner extends PeriodicExclusiveRunner {
     };
   }
 
-  private async processProject(projectId: string): Promise<void> {
+  private async processProject(projectId: string): Promise<boolean> {
     // Get trace IDs to delete (no orderBy for faster query)
     const pendingDeletions = await prisma.pendingDeletion.findMany({
       where: {
@@ -141,7 +143,7 @@ export class BatchTraceDeletionCleaner extends PeriodicExclusiveRunner {
       logger.info(`${this.name}: No traces to delete for project`, {
         projectId,
       });
-      return;
+      return true;
     }
 
     const traceIdsToDelete = pendingDeletions.map((d) => d.objectId);
@@ -151,11 +153,42 @@ export class BatchTraceDeletionCleaner extends PeriodicExclusiveRunner {
       count: traceIdsToDelete.length,
     });
 
-    // Delete from both Postgres and ClickHouse in parallel
-    await Promise.all([
+    try {
+      await this.deleteAndMarkTraces(projectId, traceIdsToDelete);
+    } catch (error) {
+      traceException(error);
+      recordIncrement(`${METRIC_PREFIX}.deletion_failures`, 1);
+      logger.warn(`${this.name}: Trace deletion failed, will retry later`, {
+        projectId,
+        count: traceIdsToDelete.length,
+        retryDelayMs: env.LANGFUSE_BATCH_TRACE_DELETION_CLEANER_INTERVAL_MS,
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      return false;
+    }
+
+    logger.info(`${this.name}: Project processed`, {
+      projectId,
+      tracesDeleted: traceIdsToDelete.length,
+    });
+
+    return true;
+  }
+
+  private async deleteAndMarkTraces(
+    projectId: string,
+    traceIdsToDelete: string[],
+  ): Promise<void> {
+    const deletionResults = await Promise.allSettled([
       processPostgresTraceDelete(projectId, traceIdsToDelete),
       processClickhouseTraceDelete(projectId, traceIdsToDelete),
     ]);
+    const failedDeletion = deletionResults.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failedDeletion) {
+      throw failedDeletion.reason;
+    }
 
     // Mark traces as deleted
     await prisma.pendingDeletion.updateMany({
@@ -177,10 +210,5 @@ export class BatchTraceDeletionCleaner extends PeriodicExclusiveRunner {
       traceIdsToDelete.length,
       { projectId },
     );
-
-    logger.info(`${this.name}: Project processed`, {
-      projectId,
-      tracesDeleted: traceIdsToDelete.length,
-    });
   }
 }
